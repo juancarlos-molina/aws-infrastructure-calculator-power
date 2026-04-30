@@ -405,3 +405,10 @@ Ensure your AWS profile has access to the BCM Pricing Calculator API in `us-east
 ---
 
 **MCP Server:** Playwright (`@playwright/mcp`) — used for Browser mode only
+
+## License and support
+
+This power uses the [Playwright MCP server](https://github.com/microsoft/playwright-mcp) (Apache-2.0) and the [AWS BCM Pricing Calculator API](https://docs.aws.amazon.com/cli/latest/reference/bcm-pricing-calculator/).
+
+- [Privacy Policy](https://aws.amazon.com/privacy/)
+- [Support](https://github.com/juancarlos-molina/aws-infrastructure-calculator-power/issues)
