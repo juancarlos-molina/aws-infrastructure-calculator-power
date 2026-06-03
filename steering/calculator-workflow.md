@@ -1,500 +1,373 @@
-# AWS Pricing Calculator — Navigation Workflow
+# AWS Pricing Calculator — Browser Navigation Workflow
 
 This steering file provides step-by-step instructions for automating the AWS Pricing Calculator website using Playwright browser tools.
 
 ---
 
-## Table of Contents
+## 🚨 MANDATORY: Verify Playwright MCP Before Starting
 
-- [General Navigation Flow](#general-navigation-flow)
-- [Step 1: Open the Calculator](#step-1-open-the-calculator)
-- [Step 2: Create an Estimate](#step-2-create-an-estimate)
-- [Step 3: Add a Service](#step-3-add-a-service)
-- [Step 4: Configure Service Parameters](#step-4-configure-service-parameters)
-- [Step 5: Review and Extract Costs](#step-5-review-and-extract-costs)
-- [Service-Specific Configuration Guides](#service-specific-configuration-guides)
-- [Handling Dynamic UI Elements](#handling-dynamic-ui-elements)
-- [Error Recovery Patterns](#error-recovery-patterns)
+**Before reading ANY further or attempting ANY browser action, you MUST verify Playwright is working.**
+
+### Pre-Check (DO THIS FIRST)
+
+```
+1. Attempt: browser_navigate to https://example.com
+2. If SUCCESS → Playwright is connected. Continue with this workflow.
+3. If FAILURE → STOP IMMEDIATELY. Do NOT proceed.
+```
+
+### If Pre-Check Fails
+
+**Tell the user:**
+
+```
+⚠️ Cannot use Browser mode — Playwright MCP is not connected.
+
+Before I can automate the AWS Pricing Calculator, the Playwright MCP server 
+must be running. Please do ONE of the following:
+
+Option A: Reconnect Playwright
+  1. Open Command Palette (Ctrl+Shift+P)
+  2. Search "Reconnect MCP Servers"  
+  3. Select "playwright"
+  4. Wait for connection confirmation
+  5. Tell me to try again
+
+Option B: Check MCP configuration
+  Verify this exists in ~/.kiro/settings/mcp.json or .kiro/settings/mcp.json:
+  {
+    "mcpServers": {
+      "playwright": {
+        "command": "npx",
+        "args": ["@playwright/mcp@latest", "--browser", "msedge"],
+        "disabled": false
+      }
+    }
+  }
+
+Option C: Switch to API mode (RECOMMENDED)
+  API mode doesn't need Playwright and is more reliable.
+  Would you like me to use API mode instead?
+```
+
+**Do NOT proceed with any browser_* tool calls until the pre-check passes.**
+**Do NOT waste time or credits attempting browser automation without a working connection.**
 
 ---
 
-## General Navigation Flow
+## ⚠️ IMPORTANT: Browser Mode Limitations
 
-The AWS Pricing Calculator at `https://calculator.aws/` is a single-page application. The general flow for adding services is:
+Browser mode is **less reliable** than API mode due to:
+- Dynamic UI that changes frequently
+- Cookie consent dialogs that block interaction
+- Anti-bot protections that may prevent automation
+- JavaScript-heavy SPA that requires careful timing
 
-```
-Open Calculator → Create Estimate → Search Service → Configure → Add to Estimate → Repeat → Review Total
-```
+**Use Browser mode only when:**
+- User explicitly needs a shareable URL
+- User doesn't have AWS credentials for API mode
+- API mode has been tried and failed
 
-**Important notes about the calculator UI:**
-- The page is JavaScript-heavy; always use `browser_snapshot` to read the current state before interacting
-- Wait for elements to load after navigation or clicks using `browser_wait_for`
-- The calculator uses dynamic forms that change based on selections
-- Always take a snapshot after each action to verify the result
-
----
-
-## Step 1: Open the Calculator
-
-```
-1. Use browser_navigate to go to https://calculator.aws/
-2. Wait for the page to load (look for "AWS Pricing Calculator" text)
-3. Take a snapshot to verify the page loaded correctly
-```
-
-**Expected state after this step:**
-- The AWS Pricing Calculator homepage is visible
-- You should see a "Create estimate" button or similar entry point
+**If Browser mode fails on >3 services, STOP and:**
+1. Present what was successfully added
+2. Provide manual instructions for remaining services
+3. Do NOT keep retrying indefinitely
 
 ---
 
-## Step 2: Create an Estimate
+## CRITICAL RULES for Browser Automation
+
+### Rule 1: Snapshot Before Every Action
 
 ```
-1. Take a snapshot to find the "Create estimate" button
-2. Click the "Create estimate" button
-3. Wait for the estimate builder page to load
-4. Take a snapshot to verify you're on the estimate configuration page
+BEFORE clicking, typing, or navigating:
+  1. browser_snapshot → read current state
+  2. Verify the target element EXISTS and contains expected text
+  3. Only THEN perform the action
+  4. browser_snapshot → verify the action worked
 ```
 
-**Expected state after this step:**
-- You should see a search bar or service selection interface
-- The estimate is empty with $0.00 total
+### Rule 2: Dismiss Overlays First
+
+**ALWAYS check for and dismiss these BEFORE any other interaction:**
+- Cookie consent dialogs ("Accept", "Dismiss", "Got it")
+- Survey popups
+- Notification banners
+- Any overlay that covers the main content
+
+```javascript
+// Pattern to dismiss overlays
+async (page) => {
+  const dismissButtons = await page.$$('button');
+  for (const btn of dismissButtons) {
+    const text = await btn.textContent();
+    if (/dismiss|accept|got it|close|no thanks/i.test(text)) {
+      await btn.click();
+      await page.waitForTimeout(500);
+    }
+  }
+}
+```
+
+### Rule 3: Verify Before Clicking Service
+
+**NEVER click a service without verifying its name matches:**
+
+```
+1. Search for service name
+2. browser_snapshot → read results
+3. Find the EXACT service name in results (not just partial match)
+4. Verify it's the correct service (e.g., "AWS Lambda" not "Lambda@Edge")
+5. Only then click "Configure"
+```
+
+### Rule 4: One Service at a Time with Verification
+
+```
+FOR EACH service:
+  1. Navigate to "Add service" page
+  2. Search for service
+  3. Verify correct service found
+  4. Click Configure
+  5. Fill parameters
+  6. Click "Save and add service"
+  7. browser_snapshot → verify it was added (look for success message)
+  8. If NOT added → retry ONCE, then skip
+```
+
+### Rule 5: Circuit Breaker
+
+- **Max 2 attempts per service** (including retries)
+- **Max 3 consecutive failures** → STOP browser mode, suggest alternatives
+- **Max 10 minutes total** → STOP and present partial results
+- **If wrong service clicked** → navigate back immediately, do NOT configure it
 
 ---
 
-## Step 3: Add a Service
-
-For each AWS service the user wants to estimate:
+## Navigation Flow
 
 ```
-1. Take a snapshot to find the search input field
-2. Type the service name in the search field (e.g., "Lambda", "S3", "DynamoDB")
-3. Wait for search results to appear
-4. Take a snapshot to see the search results
-5. Click on the correct service from the results
-6. Wait for the service configuration page to load
-7. Take a snapshot to see the configuration options
+Open Calculator → Dismiss Overlays → Create Estimate → 
+  FOR EACH service:
+    Search → Verify → Configure → Save → Verify
+  → Navigate to Summary → Extract URL → Present Results
 ```
-
-**Tips for service search:**
-- Use the official AWS service name (e.g., "AWS Lambda" not just "Lambda")
-- If the first search doesn't find the service, try alternative names
-- Some services are grouped (e.g., "Amazon RDS for MySQL" vs "Amazon RDS for PostgreSQL")
 
 ---
 
-## Step 4: Configure Service Parameters
-
-Each service has different configuration options. The general approach is:
+## Step 1: Open Calculator and Dismiss Overlays
 
 ```
-1. Take a snapshot to see all available configuration fields
-2. Set the AWS Region (usually the first option)
-3. Fill in usage parameters based on user input or defaults
-4. Look for "Add to my estimate" or "Save and add service" button
-5. Click the add/save button
-6. Wait for confirmation
-7. Take a snapshot to verify the service was added
+1. browser_navigate to https://calculator.aws/
+2. browser_wait_for "AWS Pricing Calculator" text (max 10 seconds)
+3. browser_snapshot → check for overlays/dialogs
+4. Dismiss any cookie consent or notification dialogs
+5. browser_snapshot → verify clean page
 ```
-
-**Region selection:**
-- Default to US East (N. Virginia) / us-east-1 unless the user specifies otherwise
-- Region affects pricing — always confirm with the user if unsure
 
 ---
 
-## Step 5: Review and Extract Costs
-
-After adding all services:
+## Step 2: Create Estimate
 
 ```
-1. Navigate to the estimate summary/overview
-2. Take a snapshot to capture the full cost breakdown
-3. Extract:
-   - Per-service monthly cost
-   - Total monthly cost
-   - Total annual cost (if shown)
-4. Extract the shareable estimate URL and estimate ID (see below)
-5. Present the results to the user in a clear format
+1. browser_snapshot → find "Create estimate" button
+2. Click "Create estimate"
+3. browser_wait_for the service search interface to appear
+4. browser_snapshot → verify you're on the add-service page
 ```
 
-### Extracting the Shareable URL and Estimate ID
+---
 
-The AWS Pricing Calculator generates a unique shareable URL for each estimate. This is critical for collaboration and record-keeping.
+## Step 3: Add Each Service
 
-**How to extract:**
-
-```
-1. After all services are added, look for a "Share" or "Save and share" button/link
-2. Take a snapshot to find the share option
-3. Click the share button
-4. Wait for the share dialog or URL to appear
-5. Take a snapshot to capture the shareable URL
-6. Extract the full URL (format: https://calculator.aws/estimate?id=XXXXXXXX)
-7. Extract the estimate ID from the URL (the value after ?id=)
-```
-
-**Alternative method — extract from browser URL bar:**
+### Search and Select
 
 ```
-1. After adding services, the browser URL may already contain the estimate ID
-2. Use browser_evaluate to get the current URL: () => window.location.href
-3. Parse the estimate ID from the URL
+1. browser_snapshot → find search input
+2. Type the FULL service name (e.g., "AWS Lambda", not just "Lambda")
+3. browser_wait_for search results (1-2 seconds)
+4. browser_snapshot → read results
+5. VERIFY the correct service appears (check full name)
+6. Click "Configure" on the CORRECT service
+7. browser_snapshot → verify you're on the configuration page
 ```
 
-**Alternative method — use the "Save and share" flow:**
+**If wrong service appears or is clicked:**
+- Navigate back immediately
+- Try alternative search term
+- If still wrong after 2 attempts → SKIP this service
+
+### Configure Parameters
 
 ```
-1. Look for "Save and share" or "Export" in the estimate summary
-2. Click it to generate a permanent shareable link
-3. The calculator will display a URL that can be copied
-4. Capture this URL from the page snapshot
+1. browser_snapshot → identify all input fields
+2. Set region (if applicable)
+3. Fill each parameter field:
+   - browser_snapshot before each field
+   - Type value
+   - browser_snapshot to verify value was entered
+4. Scroll down to find "Save and add service" button
+5. Click save button
+6. browser_snapshot → verify success message
 ```
 
-**Cost summary format to present to the user:**
+**If "Save" button not found:**
+- Try scrolling down
+- Try browser_evaluate to find and click it via JavaScript
+- If still not found after 2 attempts → navigate back, skip this service
+
+### Verify Addition
+
+After clicking save:
+```
+1. browser_snapshot → look for:
+   - "Successfully added" message
+   - Service name in the estimate list
+   - Updated cost total
+2. If NOT verified → the service was NOT added, log as failure
+```
+
+---
+
+## Step 4: Extract Shareable URL
+
+After all services are added:
 
 ```
-## AWS Infrastructure Cost Estimate
+1. Navigate to estimate summary (https://calculator.aws/#/estimate)
+2. browser_snapshot → verify services are listed with costs
+3. Look for "Share" button
+4. Click "Share"
+5. browser_snapshot → look for share dialog
+6. If "Public server acknowledgment" appears → click "Agree and continue"
+7. browser_snapshot → extract the URL from the share dialog
+8. Use browser_evaluate to get URL: () => document.querySelector('input[readonly]')?.value
+```
 
+**Alternative URL extraction methods:**
+```javascript
+// Method 1: From share dialog input
+async (page) => {
+  const inputs = await page.$$('input[readonly]');
+  for (const input of inputs) {
+    const value = await input.inputValue();
+    if (value.includes('calculator.aws')) return value;
+  }
+}
+
+// Method 2: From current URL after sharing
+async (page) => page.url()
+```
+
+**If URL extraction fails after 3 attempts:**
+- Report the failure explicitly
+- Provide the estimate summary (services + costs) without URL
+- Suggest user manually click "Share" in the calculator
+
+---
+
+## Step 5: Present Results
+
+```markdown
+## AWS Infrastructure Cost Estimate (Browser Mode)
+
+### Services Added
 | Service | Monthly Cost |
 |---------|-------------|
 | AWS Lambda | $X.XX |
-| Amazon S3 | $X.XX |
-| Amazon DynamoDB | $X.XX |
-| ... | ... |
-| **Total** | **$XX.XX** |
+| Amazon EC2 | $XX.XX |
 
-**Region:** US East (N. Virginia)
-**Pricing model:** On-Demand
+### Services NOT Added (failed)
+| Service | Reason |
+|---------|--------|
+| ElastiCache | Could not find Configure button |
 
 ### Shareable Estimate
+- **URL:** https://calculator.aws/#/estimate?id=XXXXX
+- **Estimate ID:** XXXXX
 
-- **Estimate URL:** https://calculator.aws/estimate?id=XXXXXXXX
-- **Estimate ID:** XXXXXXXX
-
-Share this URL with your team to review or modify the estimate.
-
-Note: This estimate uses on-demand pricing. Reserved instances or savings plans may reduce costs significantly.
+### Notes
+- X of Y services were successfully added
+- Failed services can be added manually using the URL above
 ```
-
-**Important:** Always include both the full URL and the estimate ID in the output. The URL allows direct access, and the ID serves as a reference for documentation and tracking.
-
-**CRITICAL — The estimate is NOT complete until the URL and ID have been presented to the user. If extraction fails, retry up to 3 times using different methods (Share button, browser URL bar, browser_evaluate). If all methods fail, report the failure explicitly — do NOT silently skip the URL/ID.**
 
 ---
 
-## Service-Specific Configuration Guides
+## Service-Specific Navigation Tips
 
 ### AWS Lambda
-
-**Key fields to configure:**
-- Architecture: x86 or Arm
-- Number of requests per month
-- Average duration per request (ms)
-- Amount of memory allocated (MB)
-- Amount of ephemeral storage (MB) — default 512 MB
-
-**Navigation pattern:**
-```
-1. Search "AWS Lambda"
-2. Click "Configure" on the Lambda result
-3. Set region
-4. Enter number of requests
-5. Enter duration per request
-6. Set memory allocation
-7. Click "Save and add service"
-```
-
-### Amazon S3
-
-**Key fields to configure:**
-- Storage class (Standard, Infrequent Access, Glacier, etc.)
-- Amount of storage (GB/month)
-- Number of PUT/COPY/POST/LIST requests
-- Number of GET/SELECT requests
-- Data transfer out (GB/month)
-
-**Navigation pattern:**
-```
-1. Search "Amazon S3"
-2. Click "Configure" on the S3 result
-3. Set region
-4. Select storage class (default: S3 Standard)
-5. Enter storage amount
-6. Enter request counts
-7. Enter data transfer
-8. Click "Save and add service"
-```
-
-### Amazon DynamoDB
-
-**Key fields to configure:**
-- Table class (Standard or Infrequent Access)
-- Capacity mode (On-demand or Provisioned)
-- For Provisioned: Read/Write capacity units
-- For On-demand: Read/Write request units per month
-- Data storage (GB)
-
-**Navigation pattern:**
-```
-1. Search "Amazon DynamoDB"
-2. Click "Configure" on the DynamoDB result
-3. Set region
-4. Select capacity mode
-5. Enter capacity/request parameters
-6. Enter storage amount
-7. Click "Save and add service"
-```
-
-### Amazon API Gateway
-
-**Key fields to configure:**
-- API type (REST API, HTTP API, WebSocket API)
-- Number of API calls per month
-- Average message size (for WebSocket)
-- Cache memory size (optional)
-
-**Navigation pattern:**
-```
-1. Search "Amazon API Gateway"
-2. Click "Configure"
-3. Set region
-4. Select API type
-5. Enter number of requests
-6. Configure cache if needed
-7. Click "Save and add service"
-```
-
-### Amazon CloudFront
-
-**Key fields to configure:**
-- Data transfer out to internet (GB/month)
-- Data transfer out to origin (GB/month)
-- Number of HTTP/HTTPS requests
-
-**Navigation pattern:**
-```
-1. Search "Amazon CloudFront"
-2. Click "Configure"
-3. Enter data transfer amounts by region
-4. Enter request counts
-5. Click "Save and add service"
-```
-
-### Amazon RDS
-
-**Key fields to configure:**
-- Database engine (MySQL, PostgreSQL, MariaDB, Oracle, SQL Server)
-- Instance type (e.g., db.t3.micro)
-- Deployment option (Single-AZ, Multi-AZ)
-- Storage type and amount (GP2, GP3, IO1)
-- Backup storage
-
-**Navigation pattern:**
-```
-1. Search "Amazon RDS for [engine]"
-2. Click "Configure"
-3. Set region
-4. Select instance type
-5. Select deployment option
-6. Configure storage
-7. Click "Save and add service"
-```
+- Search: "AWS Lambda" (not just "Lambda")
+- Key fields: Requests/month, Duration (ms), Memory (MB)
+- Watch out for: "Lambda@Edge" appearing in results — wrong service
 
 ### Amazon EC2
+- Search: "Amazon EC2"
+- Key fields: OS, Instance type, Hours/month
+- Watch out for: Many sub-options (Dedicated, Spot, etc.) — use "On-Demand"
 
-**Key fields to configure:**
-- Operating system (Linux, Windows)
-- Instance type (e.g., t3.micro)
-- Pricing model (On-Demand, Reserved, Spot)
-- Number of instances
-- Usage hours per month
-- Storage (EBS volume type and size)
+### Amazon RDS
+- Search: "Amazon RDS for [engine]" (e.g., "Amazon RDS for SQL Server")
+- Key fields: Instance type, Deployment (Single/Multi-AZ), Storage
+- Watch out for: Instance type dropdown may require scrolling
 
-**Navigation pattern:**
-```
-1. Search "Amazon EC2"
-2. Click "Configure"
-3. Set region
-4. Select OS
-5. Select instance type
-6. Enter number of instances
-7. Enter usage hours
-8. Configure EBS storage
-9. Click "Save and add service"
-```
+### Amazon API Gateway
+- Search: "Amazon API Gateway"
+- Key fields: API type (REST/HTTP), Requests/month
 
-### Amazon SQS
+### Amazon ElastiCache
+- Search: "Amazon ElastiCache"
+- Key fields: Engine (Redis/Memcached), Node type, Number of nodes
 
-**Key fields to configure:**
-- Queue type (Standard or FIFO)
-- Number of requests per month
-- Average message size
-
-**Navigation pattern:**
-```
-1. Search "Amazon SQS"
-2. Click "Configure"
-3. Set region
-4. Select queue type
-5. Enter request count
-6. Click "Save and add service"
-```
-
-### Amazon SNS
-
-**Key fields to configure:**
-- Number of API requests per month
-- Number of notifications (HTTP, Email, SMS, etc.)
-- Data transfer
-
-**Navigation pattern:**
-```
-1. Search "Amazon SNS"
-2. Click "Configure"
-3. Set region
-4. Enter API requests
-5. Enter notification counts by type
-6. Click "Save and add service"
-```
-
-### Amazon Cognito
-
-**Key fields to configure:**
-- Number of monthly active users (MAUs)
-- Advanced security features (on/off)
-
-**Navigation pattern:**
-```
-1. Search "Amazon Cognito"
-2. Click "Configure"
-3. Set region
-4. Enter MAU count
-5. Toggle advanced security if needed
-6. Click "Save and add service"
-```
-
----
-
-## Handling Dynamic UI Elements
-
-The AWS Pricing Calculator is a dynamic web application. Here are patterns for handling common UI challenges:
-
-### Dropdowns and Select Menus
-
-```
-1. Take a snapshot to find the dropdown element
-2. Click the dropdown to open it
-3. Take a snapshot to see the options
-4. Click the desired option
-5. Take a snapshot to verify the selection
-```
-
-### Expandable Sections
-
-Some configuration sections are collapsed by default:
-
-```
-1. Take a snapshot to identify collapsed sections
-2. Click the section header or expand button
-3. Wait for the section to expand
-4. Take a snapshot to see the expanded content
-```
-
-### Tab Navigation
-
-Some services have tabbed configuration:
-
-```
-1. Take a snapshot to see available tabs
-2. Click the desired tab
-3. Wait for tab content to load
-4. Take a snapshot to see the tab content
-```
-
-### Input Fields with Units
-
-Many fields have unit selectors (GB, TB, requests, etc.):
-
-```
-1. First set the unit if it's not the default
-2. Then enter the numeric value
-3. Verify the value was entered correctly with a snapshot
-```
+### Elastic Load Balancing
+- Search: "Elastic Load Balancing"
+- Key fields: Type (ALB/NLB/CLB), LCUs or NLCUs
+- Watch out for: Three different load balancer types in one service page
 
 ---
 
 ## Error Recovery Patterns
 
-### Element Not Found
+### Cookie Dialog Won't Dismiss
+```javascript
+async (page) => {
+  const selectors = [
+    'button:has-text("Dismiss")',
+    'button:has-text("Accept")',
+    'button:has-text("Got it")',
+    '[data-testid="cookie-dismiss"]',
+    '.awsui-modal-dismiss'
+  ];
+  for (const sel of selectors) {
+    const el = await page.$(sel);
+    if (el) { await el.click(); break; }
+  }
+}
+```
 
-If a UI element can't be found:
-1. Take a fresh snapshot to see the current page state
-2. The UI may have changed — look for alternative element names
-3. Try scrolling down to find elements below the fold
-4. If the page seems stuck, navigate back and retry
+### Page Seems Stuck
+1. Wait 3 seconds
+2. Take screenshot to see visual state
+3. If still stuck, navigate to `https://calculator.aws/#/estimate`
+4. If estimate is empty, start over
+5. If estimate has services, continue from summary
 
-### Navigation Lost
-
-If you end up on an unexpected page:
-1. Take a snapshot to understand where you are
-2. Navigate back to `https://calculator.aws/`
-3. Look for any existing estimate to continue from
-4. If the estimate was lost, start over
-
-### Service Configuration Timeout
-
-If a service configuration page takes too long:
-1. Wait a few seconds using `browser_wait_for`
-2. Take a snapshot to check if the page loaded partially
-3. If still loading, try refreshing the page
-4. If persistent, skip this service and note it for the user
-
-### Calculator UI Updates
-
-The AWS Pricing Calculator UI may change over time:
-1. Always use `browser_snapshot` to read the current state rather than assuming fixed element positions
-2. Use text-based element identification when possible
-3. If the UI has changed significantly, inform the user and suggest using the calculator manually
+### Wrong Page After Click
+1. Check current URL with `browser_evaluate(() => window.location.href)`
+2. If on wrong page, navigate back
+3. If navigation history is lost, go to `https://calculator.aws/`
 
 ---
 
-## Document Parsing Strategy
+## When to Give Up on Browser Mode
 
-### How to Extract AWS Services from Design Documents
+**STOP browser automation if:**
+- 3 consecutive services fail to be added
+- Total time exceeds 10 minutes
+- The calculator page shows errors or is unresponsive
+- Cookie/overlay dialogs keep reappearing after dismissal
 
-When reading a design or architecture document, follow this strategy:
-
-1. **Scan for explicit AWS service names**
-   - Look for patterns like "AWS Lambda", "Amazon S3", "DynamoDB", etc.
-   - Check both full names and abbreviations
-
-2. **Scan for infrastructure patterns**
-   - "serverless" → Lambda + API Gateway
-   - "static website hosting" → S3 + CloudFront
-   - "message queue" → SQS
-   - "notification service" → SNS
-   - "user authentication" → Cognito
-   - "relational database" → RDS
-   - "NoSQL database" → DynamoDB
-   - "container orchestration" → ECS or EKS
-   - "load balancer" → ALB/ELB
-   - "CDN" → CloudFront
-   - "DNS" → Route 53
-   - "monitoring" → CloudWatch
-   - "secrets management" → Secrets Manager
-   - "encryption" → KMS
-
-3. **Check architecture diagrams (text-based)**
-   - Parse ASCII art diagrams for service names
-   - Look for service names in diagram labels
-
-4. **Check the technology stack section**
-   - Many design docs list the tech stack explicitly
-   - Map technologies to AWS services
-
-5. **Present findings to the user**
-   - List all detected services with confidence level
-   - Ask the user to confirm, remove, or add services
-   - For each confirmed service, ask about usage parameters or use defaults
+**When stopping, provide:**
+1. List of services that WERE successfully added (with costs)
+2. The estimate URL (if available)
+3. Manual instructions for adding remaining services
+4. Suggestion to try API mode instead

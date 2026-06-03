@@ -10,152 +10,204 @@ author: "Kiro Community"
 
 ## Overview
 
-This power helps you estimate AWS infrastructure costs directly from your architecture and design documents. It reads your project's design files (such as `design.md` or any markdown file you specify), identifies the AWS services referenced in the architecture, and generates a cost estimate.
+This power helps you estimate AWS infrastructure costs directly from your architecture and design documents. It reads your project's design files, identifies the AWS services referenced in the architecture, and generates a cost estimate.
 
 **Two estimation modes are available:**
 
-1. **Browser mode (Playwright)** — Automates the [AWS Pricing Calculator](https://calculator.aws/) website via browser. Visual, interactive, and produces a shareable URL. No AWS credentials required.
-2. **API mode (BCM Pricing Calculator API)** — Uses the [BCM Pricing Calculator API](https://docs.aws.amazon.com/cli/latest/reference/bcm-pricing-calculator/) via AWS CLI. Programmatic, faster, supports discounts and commitments. Requires AWS credentials with appropriate permissions.
+1. **API mode (BCM Pricing Calculator API)** — Uses the BCM Pricing Calculator API via AWS CLI. Programmatic, faster, more reliable. Requires AWS credentials with appropriate permissions. **RECOMMENDED as primary mode.**
+2. **Browser mode (Playwright)** — Automates the AWS Pricing Calculator website via browser. Visual, produces a shareable URL. No AWS credentials required. **Use as fallback or for shareable URLs only.**
 
-The common workflow is:
-1. Ask the user to choose estimation mode: Browser (Playwright) or API (BCM Pricing Calculator)
-2. Read and parse architecture/design documents
-3. Extract and list AWS service components found
-4. Let you select which services to estimate and confirm usage parameters
-5. Execute the estimate using the chosen mode
-6. Present the cost summary with shareable estimate URL/ID — **the URL and ID are mandatory outputs, never skip them**
+## CRITICAL RULES — Read Before Any Estimation
+
+### Rule 1: One Service at a Time (MANDATORY)
+
+**NEVER batch all services in a single call.** Add services ONE AT A TIME:
+
+```
+FOR EACH service:
+  1. Attempt to add (API call or browser action)
+  2. IMMEDIATELY verify the result
+  3. If SUCCESS → log cost, continue to next service
+  4. If FAILURE → retry with alternative parameters (max 2 retries)
+  5. If still failing → SKIP, log the failure, continue to next service
+```
+
+### Rule 2: Circuit Breaker (MANDATORY)
+
+**Stop and report when things aren't working:**
+
+- **Max 2 retries per service** — after 2 failures, skip and move on
+- **Max 5 minutes total** — if estimation exceeds 5 minutes, stop and present partial results
+- **If >50% of services fail** — STOP, report what worked, suggest switching modes
+- **NEVER loop indefinitely** — the user's time and credits are precious
+
+### Rule 3: Honest Reporting (MANDATORY)
+
+**ALWAYS present results in this format, even if partial:**
+
+```markdown
+## Estimation Results
+
+### ✅ Successfully Estimated
+| Service | Monthly Cost | Parameters |
+|---------|-------------|------------|
+| Lambda  | $X.XX       | 1M req, 256MB, 200ms |
+
+### ❌ Failed to Estimate
+| Service | Reason | Suggested Action |
+|---------|--------|-----------------|
+| ElastiCache | Invalid usage type | Add manually in calculator |
+
+### Summary
+- Estimated: X of Y services
+- Partial Monthly Total: $XX.XX
+- Missing services may add $XX-$XX/month (rough estimate)
+```
+
+**NEVER:**
+- Present $11/month as "complete" when 12 services are missing
+- Present $7.5M/month without validating parameters are reasonable
+- Silently skip failed services without reporting them
+
+### Rule 4: Parameter Validation (MANDATORY)
+
+Before submitting any service configuration, validate:
+- Instance types are reasonable for the workload (not db.m6i.12xlarge for a dev environment)
+- Amounts are in the correct unit (hours, GB-seconds, requests)
+- Monthly costs per service are within expected ranges:
+  - Lambda: $1-$500/month for most workloads
+  - EC2: $10-$2,000/month per instance
+  - RDS: $15-$5,000/month per instance
+  - If a single service exceeds $10,000/month, STOP and confirm with user
+
+### Rule 5: Windows/PowerShell Compatibility (MANDATORY)
+
+**On Windows, ALWAYS:**
+1. Write JSON to a temporary file (never pass inline)
+2. Use `file://` prefix with AWS CLI to read from file
+3. Or use Python subprocess to call AWS CLI
+4. NEVER use PowerShell here-strings with AWS CLI — they strip quotes
+5. NEVER pass JSON as inline argument in PowerShell — it WILL break
+
+**Correct pattern (file://):**
+```bash
+# Write JSON to file first, then reference with file://
+aws bcm-pricing-calculator batch-create-workload-estimate-usage \
+  --workload-estimate-id "ESTIMATE_ID" \
+  --usage file://usage.json \
+  --region us-east-1
+```
+
+**Correct pattern (Python):**
+```python
+import json, subprocess, os
+
+usage = [{"serviceCode": "AWSLambda", "usageType": "Lambda-GB-Second",
+          "operation": "Invoke", "key": "lambda1",
+          "usageAccountId": "123456789012", "amount": 400000}]
+
+json_file = os.path.join(os.getcwd(), "temp_usage.json")
+with open(json_file, "w") as f:
+    json.dump(usage, f)
+
+result = subprocess.run(
+    ["aws", "bcm-pricing-calculator", "batch-create-workload-estimate-usage",
+     "--workload-estimate-id", estimate_id,
+     "--usage", f"file://{json_file}",
+     "--region", "us-east-1"],
+    capture_output=True, text=True
+)
+print(result.stdout or result.stderr)
+os.remove(json_file)
+```
+
+**WRONG patterns (will fail on Windows):**
+```powershell
+# ❌ WRONG - PowerShell strips quotes from JSON
+$usage = @'[{"serviceCode": "AWSLambda"}]'@
+aws bcm-pricing-calculator ... --usage $usage
+
+# ❌ WRONG - Inline JSON in PowerShell
+aws bcm-pricing-calculator ... --usage '[{"serviceCode": "AWSLambda"}]'
+
+# ❌ WRONG - Get-Content without file:// prefix
+aws bcm-pricing-calculator ... --usage (Get-Content file.json -Raw)
+
+# ❌ WRONG - ConvertTo-Json strips quotes when passed to external commands
+$obj | ConvertTo-Json | aws bcm-pricing-calculator ...
+```
+
+### Rule 6: Mode Fallback Strategy
+
+```
+IF API Mode fails on >3 services:
+  → Ask user: "API mode is having issues. Switch to Browser mode 
+     for remaining services, or generate manual instructions?"
+
+IF Browser Mode fails on >3 services:
+  → STOP. Generate a manual instruction document with:
+     - Services that were estimated (with costs)
+     - Step-by-step instructions for adding remaining services manually
+     - Pre-filled parameter values for each service
+  → Do NOT keep retrying indefinitely
+```
+
+---
 
 ## MANDATORY Output Requirements
 
-**CRITICAL — Every estimation run MUST end by presenting the following to the user. The estimate is NOT considered complete without these:**
+**Every estimation run MUST end with:**
 
-### Browser Mode Output (Required)
-- **Estimate URL**: The full shareable URL from the AWS Pricing Calculator (e.g., `https://calculator.aws/estimate?id=XXXXX`)
-- **Estimate ID**: The ID extracted from the URL
+### API Mode Output
+- **Estimate ID**: The workload estimate UUID
+- **Retrieval command**: Pre-filled `aws bcm-pricing-calculator get-workload-estimate` command
+- **Per-service breakdown**: Cost for each successfully added service
+- **Failure report**: Which services failed and why
 
-### API Mode Output (Required)
-- **Estimate ID**: The workload estimate UUID returned by `create-workload-estimate`
-- **Retrieval command**: The `aws bcm-pricing-calculator get-workload-estimate` command with the estimate ID pre-filled
+### Browser Mode Output
+- **Estimate URL**: The shareable URL (format: `https://calculator.aws/#/estimate?id=XXXXX`)
+- **Per-service breakdown**: Cost for each successfully added service
+- **Failure report**: Which services failed and why
 
-### Required Output Format
-
-The final output to the user MUST always include this block (adapt values to the mode used):
-
-```
-### Estimate Reference
-- **Estimate ID:** {id}
-- **Estimate URL:** {url or retrieval command}
-- **Share this** with your team to review or modify the estimate.
-```
-
-**Do NOT present cost results without the estimate URL/ID. If extraction fails, retry. If it still fails, report the failure explicitly.**
+---
 
 ## Available Steering Files
 
-- **calculator-workflow** — Step-by-step guide for navigating the AWS Pricing Calculator UI via Playwright (Browser mode)
-- **api-workflow** — Step-by-step guide for using the BCM Pricing Calculator API via AWS CLI (API mode)
+- **api-workflow** — Step-by-step guide for BCM Pricing Calculator API with validated usage types (RECOMMENDED)
+- **calculator-workflow** — Step-by-step guide for Playwright browser automation (FALLBACK)
+
+---
 
 ## Onboarding
 
-### MANDATORY: Mode Selection (Must Be Done First)
+### Mode Selection
 
-**CRITICAL — Before reading any design file, before extracting any components, before doing ANY estimation work, you MUST ask the user which estimation mode they want to use.**
+Present both options and recommend API mode:
 
-**Do NOT skip this step. Do NOT assume a default mode. Do NOT proceed until the user has explicitly chosen.**
+| Feature | API Mode (RECOMMENDED) | Browser Mode |
+|---------|----------------------|--------------|
+| Reliability | ★★★★★ | ★★☆☆☆ |
+| Speed | ★★★★★ | ★★☆☆☆ |
+| Shareable URL | ❌ (ID only) | ✅ |
+| AWS credentials | Required | Not required |
+| Windows compatible | ✅ (with file:// pattern) | ⚠️ (fragile) |
+| Cost accuracy | ★★★★★ | ★★★☆☆ |
 
-Present the following two options to the user and wait for their choice:
+### Prerequisites — API Mode (RECOMMENDED)
 
-**Option 1: Browser Mode (Playwright)**
-- Automates the AWS Pricing Calculator website at https://calculator.aws/
-- Visual and interactive — the user can see the browser navigating
-- Produces a shareable calculator URL with estimate ID
-- No AWS credentials required
-- Best for: quick visual estimates, sharing with non-technical stakeholders
-
-**Option 2: API Mode (BCM Pricing Calculator API)**
-- Uses the BCM Pricing Calculator API via AWS CLI commands
-- Programmatic and faster — no browser needed
-- Returns a workload estimate ID queryable via AWS CLI
-- Requires AWS credentials with `bcm-pricing-calculator` permissions
-- Supports discounts and commitment pricing (Savings Plans, Reserved Instances)
-- Best for: automated pipelines, detailed estimates with discounts
-
-**Comparison table for reference:**
-
-| Feature | Browser Mode (Playwright) | API Mode (BCM Pricing Calculator) |
-|---------|--------------------------|-----------------------------------|
-| **How it works** | Automates the AWS Calculator website | Calls the BCM Pricing Calculator API via AWS CLI |
-| **AWS credentials needed** | No | Yes (with `bcm-pricing-calculator` permissions) |
-| **Speed** | Slower (UI navigation) | Faster (direct API calls) |
-| **Shareable output** | Calculator URL with estimate ID | Workload estimate ID (queryable via API) |
-| **Discount support** | On-demand pricing only | Supports discounts and commitments |
-| **Visual feedback** | Yes (browser visible) | No (CLI output) |
-| **Best for** | Quick visual estimates, sharing with non-technical stakeholders | Automated pipelines, detailed estimates with discounts |
-
-**After the user chooses:**
-- If **Browser mode** → Read the `calculator-workflow` steering file for detailed Playwright navigation steps
-- If **API mode** → Read the `api-workflow` steering file for detailed AWS CLI command steps
-- Then proceed with reading the design file and extracting components
-
-### Prerequisites — Browser Mode (Playwright)
-
-- **Playwright MCP server** must be installed and configured in Kiro
-- A browser supported by Playwright (Chromium, Firefox, or Edge)
-- Internet access to reach `https://calculator.aws/`
-
-**Playwright MCP Installation:**
-
-Add the following to your MCP configuration at workspace level (`.kiro/settings/mcp.json`) or user level (`~/.kiro/settings/mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "playwright": {
-      "command": "npx",
-      "args": ["@playwright/mcp@latest"],
-      "disabled": false,
-      "autoApprove": [
-        "browser_snapshot",
-        "browser_click",
-        "browser_type",
-        "browser_navigate",
-        "browser_wait_for"
-      ]
-    }
-  }
-}
-```
-
-**Verification:**
-1. Ask Kiro to navigate to `https://calculator.aws/`
-2. The browser should open and display the AWS Pricing Calculator homepage
-3. If you see the page, Browser mode is ready
-
-### Prerequisites — API Mode (BCM Pricing Calculator)
-
-- **AWS CLI v2** installed and configured with valid credentials
-- AWS credentials must have permissions for the `bcm-pricing-calculator` service
-- The API endpoint is available in `us-east-1`
+- **AWS CLI v2** installed and configured
+- IAM permissions for `bcm-pricing-calculator` service
+- API endpoint: `us-east-1` only
 
 **Required IAM permissions:**
 ```json
 {
   "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "bcm-pricing-calculator:CreateWorkloadEstimate",
-        "bcm-pricing-calculator:CreateWorkloadEstimateUsage",
-        "bcm-pricing-calculator:GetWorkloadEstimate",
-        "bcm-pricing-calculator:ListWorkloadEstimateUsage",
-        "bcm-pricing-calculator:ListWorkloadEstimates",
-        "bcm-pricing-calculator:BatchCreateWorkloadEstimateUsage",
-        "bcm-pricing-calculator:DeleteWorkloadEstimate"
-      ],
-      "Resource": "*"
-    }
-  ]
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["bcm-pricing-calculator:*"],
+    "Resource": "*"
+  }]
 }
 ```
 
@@ -163,252 +215,211 @@ Add the following to your MCP configuration at workspace level (`.kiro/settings/
 ```bash
 aws bcm-pricing-calculator list-workload-estimates --region us-east-1
 ```
-If this returns a JSON response (even an empty list), API mode is ready.
 
-## Common Workflows
+### Prerequisites — Browser Mode
 
-### Workflow 1: Estimate Costs from a Design Document
+**⚠️ MANDATORY PRE-CHECK: Before attempting ANY browser automation, you MUST verify that the Playwright MCP server is running and responsive. Do NOT proceed with browser mode if this check fails.**
 
-This is the primary workflow. The agent reads your design file, extracts AWS components, and runs the estimate.
+**Step 1: Verify Playwright MCP is connected**
 
-**How to use:**
+Before doing anything else, attempt a simple navigation test:
+```
+browser_navigate to https://example.com
+```
 
-Tell the agent something like:
-- "Estimate the AWS infrastructure cost for my project based on the design document"
-- "Calculate AWS costs from `design.md`"
-- "Read `docs/architecture.md` and estimate the AWS infrastructure cost"
+- If this succeeds → Playwright is working, proceed with browser mode
+- If this fails with "Failed to call MCP tool" or connection error → **STOP. Playwright is NOT available.**
 
-**Steps the agent will follow:**
+**Step 2: If Playwright is NOT available, inform the user:**
 
-1. **FIRST: Ask for estimation mode** (MANDATORY — see Onboarding section)
-   - Present the two options: Browser mode (Playwright) or API mode (BCM Pricing Calculator API)
-   - Wait for the user's explicit choice before proceeding
-   - Load the corresponding steering file based on their choice
+```
+⚠️ Playwright MCP server is not connected or not responding.
 
-2. **Read the design file**
-   - Looks for `design.md` in the current spec directory (`.kiro/specs/{feature}/design.md`)
-   - If not found, asks you to specify the file path
-   - Parses the document for AWS service references
+Browser mode requires a working Playwright MCP connection. Please:
 
-3. **Extract AWS components**
-   - Scans for mentions of AWS services (Lambda, S3, DynamoDB, API Gateway, CloudFront, RDS, EC2, ECS, SQS, SNS, Cognito, etc.)
-   - Also detects infrastructure patterns that imply AWS services (e.g., "serverless" implies Lambda + API Gateway, "CDN" implies CloudFront)
-   - Presents the list of identified components
+1. Check MCP server status in Kiro's MCP panel (look for "playwright" server)
+2. If disconnected: Use Command Palette → "Reconnect MCP Servers" → select "playwright"
+3. If not configured: Add this to your MCP settings (.kiro/settings/mcp.json or ~/.kiro/settings/mcp.json):
 
-4. **User confirmation**
-   - Shows the list of AWS services found
-   - Lets you select which ones to include in the estimate
-   - Lets you add services that weren't detected
-   - Lets you specify usage parameters (requests/month, storage size, etc.)
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["@playwright/mcp@latest", "--browser", "msedge"],
+      "disabled": false
+    }
+  }
+}
 
-5. **Execute estimate**
-   - **Browser mode**: Navigates to `https://calculator.aws/`, adds each service, configures parameters, extracts the shareable URL and estimate ID
-   - **API mode**: Creates a workload estimate via `create-workload-estimate`, adds usage via `batch-create-workload-estimate-usage`, retrieves results via `get-workload-estimate`
+4. After configuring, restart Kiro or reconnect MCP servers
+5. Then try again
 
-6. **MANDATORY: Present results with URL and ID**
-   - Shows a summary with per-service and total monthly cost
-   - **MUST return the shareable estimate URL and estimate ID — this is NOT optional**
-   - **Browser mode**: Extract the URL from the calculator (format: `https://calculator.aws/estimate?id=XXXXX`) and the estimate ID
-   - **API mode**: Return the workload estimate ID (UUID) and the AWS CLI command to retrieve it
-   - The estimate is NOT complete until the URL/ID has been presented to the user
+Alternative: Use API mode instead (recommended — more reliable, no browser needed)
+```
 
-### Workflow 2: Quick Estimate from a Specific File
+**Do NOT attempt browser_navigate, browser_click, browser_snapshot, or any other Playwright tool until the pre-check passes. Attempting browser automation without a working MCP connection wastes time and credits.**
 
-For when you have a specific markdown file (not necessarily a spec design doc) that describes your architecture.
+**Required infrastructure:**
+- Playwright MCP server configured and connected (verified via pre-check above)
+- Supported browser installed (Chromium, Edge, or Firefox)
+- Internet access to `https://calculator.aws/`
 
-**How to use:**
-
-- "Estimate AWS costs from `README.md`"
-- "Calculate infrastructure costs based on `docs/infra-plan.md`"
-
-The agent will read the specified file and follow the same extraction and calculation flow.
-
-### Workflow 3: Manual Service Selection
-
-For when you want to skip the document parsing and directly specify services.
-
-**How to use:**
-
-- "Calculate AWS costs for: Lambda (1M requests/month), DynamoDB (50GB storage, 100 RCU), S3 (500GB), CloudFront (1TB transfer)"
-
-The agent will ask for mode selection and then configure the specified services directly.
-
-## AWS Service Detection Patterns
-
-The agent looks for these patterns when scanning architecture documents:
-
-| Pattern in Document | AWS Service Detected | BCM Service Code |
-|---------------------|---------------------|------------------|
-| Lambda, serverless function, function-as-a-service | AWS Lambda | `AWSLambda` |
-| S3, object storage, file storage, bucket | Amazon S3 | `AmazonS3` |
-| DynamoDB, NoSQL database, document database | Amazon DynamoDB | `AmazonDynamoDB` |
-| RDS, relational database, PostgreSQL, MySQL, Aurora | Amazon RDS / Aurora | `AmazonRDS` |
-| API Gateway, REST API, HTTP API, WebSocket API | Amazon API Gateway | `AmazonApiGateway` |
-| CloudFront, CDN, content delivery | Amazon CloudFront | `AmazonCloudFront` |
-| EC2, virtual machine, compute instance, server | Amazon EC2 | `AmazonEC2` |
-| ECS, container, Fargate, Docker | Amazon ECS / Fargate | `AmazonECS` |
-| SQS, message queue, queue | Amazon SQS | `AmazonSQS` |
-| SNS, notification, pub/sub, topic | Amazon SNS | `AmazonSNS` |
-| Cognito, authentication, user pool, identity | Amazon Cognito | `AmazonCognito` |
-| EventBridge, event bus, event-driven | Amazon EventBridge | `AmazonEventBridge` |
-| Step Functions, state machine, workflow orchestration | AWS Step Functions | `AWSStepFunctions` |
-| ElastiCache, Redis, Memcached, cache | Amazon ElastiCache | `AmazonElastiCache` |
-| Route 53, DNS, domain | Amazon Route 53 | `AmazonRoute53` |
-| CloudWatch, monitoring, logging, metrics | Amazon CloudWatch | `AmazonCloudWatch` |
-| WAF, firewall, web application firewall | AWS WAF | `awswaf` |
-| Secrets Manager, secrets, credentials store | AWS Secrets Manager | `AWSSecretsManager` |
-| Parameter Store, SSM, configuration | AWS Systems Manager | `AmazonSSM` |
-| KMS, encryption, key management | AWS KMS | `awskms` |
-| SES, email service, transactional email | Amazon SES | `AmazonSES` |
-| Amplify, frontend hosting | AWS Amplify | `AWSAmplify` |
-| AppSync, GraphQL | AWS AppSync | `AWSAppSync` |
-| EKS, Kubernetes | Amazon EKS | `AmazonEKS` |
-| ECR, container registry | Amazon ECR | `AmazonECR` |
-| ALB, load balancer, ELB | Elastic Load Balancing | `AWSELB` |
-| NAT Gateway, VPC, networking | Amazon VPC | `AmazonVPC` |
-
-## Default Usage Parameters
-
-When the design document doesn't specify usage details, the agent uses these defaults as starting points (and asks the user to confirm or adjust):
-
-| Service | Default Parameter | Default Value |
-|---------|-------------------|---------------|
-| Lambda | Requests/month | 1,000,000 |
-| Lambda | Avg duration | 200ms |
-| Lambda | Memory | 256 MB |
-| S3 | Storage | 100 GB |
-| S3 | GET requests/month | 100,000 |
-| DynamoDB | Storage | 25 GB |
-| DynamoDB | Read capacity | 25 RCU |
-| DynamoDB | Write capacity | 25 WCU |
-| API Gateway | Requests/month | 1,000,000 |
-| CloudFront | Data transfer/month | 100 GB |
-| RDS | Instance type | db.t3.micro |
-| RDS | Storage | 20 GB |
-| EC2 | Instance type | t3.micro |
-| EC2 | Hours/month | 730 (24/7) |
-| SQS | Requests/month | 1,000,000 |
-| SNS | Notifications/month | 100,000 |
-| Cognito | Monthly active users | 1,000 |
-
-## Troubleshooting
-
-### Browser Mode Issues
-
-#### Browser Won't Open
-
-**Problem:** Playwright fails to launch the browser
-**Solutions:**
-1. Verify Playwright MCP is configured correctly in your MCP settings
-2. Check that a supported browser is installed (Chromium, Edge, or Firefox)
-3. Restart Kiro and try again
-
-#### AWS Calculator Page Not Loading
-
-**Problem:** The calculator page loads but shows errors or is blank
-**Solutions:**
-1. Check your internet connection
-2. Try navigating to `https://calculator.aws/` manually
-3. The AWS Calculator may be temporarily unavailable — wait and retry
-
-#### Service Not Found in Calculator
-
-**Problem:** A specific AWS service can't be found in the calculator search
-**Solutions:**
-1. The service name in the calculator may differ from common usage
-2. Some newer or niche services may not be in the calculator yet
-3. You can skip that service and add it manually later
-
-### API Mode Issues
-
-#### Access Denied
-
-**Problem:** `AccessDeniedException` when calling BCM Pricing Calculator API
-**Solutions:**
-1. Verify your AWS credentials are configured: `aws sts get-caller-identity`
-2. Ensure the IAM user/role has the required `bcm-pricing-calculator` permissions (see Onboarding section)
-3. The API is only available in `us-east-1` — ensure you're using `--region us-east-1`
-
-#### Workload Estimate Status INVALID
-
-**Problem:** The workload estimate shows status `INVALID` or `ACTION_NEEDED`
-**Solutions:**
-1. Check the `failureMessage` in the `get-workload-estimate` response
-2. Verify the service codes and usage types are correct
-3. Some service/usage type combinations may not be supported — try a different configuration
-
-#### AWS CLI Not Found
-
-**Problem:** `aws` command not recognized
-**Solutions:**
-1. Install AWS CLI v2: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html
-2. Verify installation: `aws --version`
-3. Configure credentials: `aws configure`
-
-### Common Issues (Both Modes)
-
-#### Incorrect Cost Estimates
-
-**Problem:** The estimated costs seem too high or too low
-**Solutions:**
-1. Review the usage parameters — defaults may not match your actual usage
-2. Check the AWS region selected (prices vary by region)
-3. On-demand pricing is used by default — reserved instances or savings plans will be cheaper
-4. Some services have free tier allowances that may apply
-
-#### Design Document Not Parsed Correctly
-
-**Problem:** The agent doesn't detect all AWS services from your document
-**Solutions:**
-1. Ensure AWS service names are mentioned explicitly in the document
-2. Use standard AWS service names (e.g., "Amazon S3" instead of just "storage")
-3. You can manually add missing services during the confirmation step
-
-## Best Practices
-
-- **Be specific in design documents**: Use explicit AWS service names for better detection
-- **Review defaults before calculating**: The default usage parameters are conservative starting points — adjust them to match your expected workload
-- **Select the correct region**: AWS pricing varies significantly by region
-- **Consider free tier**: For new AWS accounts, many services have a 12-month free tier
-- **Iterate on estimates**: Run the calculator multiple times with different parameters to understand cost sensitivity
-- **Save and share estimate URLs/IDs**: Always capture the shareable URL or estimate ID for team review
-- **Compare architectures**: Save each estimate to compare costs between different architectural approaches
-- **Use API mode for automation**: If you need to run estimates frequently or integrate into CI/CD, API mode is more reliable
-- **Use Browser mode for stakeholder demos**: The visual calculator is better for presentations and non-technical audiences
-
-## Configuration
-
-### Browser Mode
-
-Requires the Playwright MCP server. Optional browser customization:
-
+**Playwright MCP config:**
 ```json
 {
   "mcpServers": {
     "playwright": {
       "command": "npx",
-      "args": ["@playwright/mcp@latest", "--browser", "chromium"],
+      "args": ["@playwright/mcp@latest", "--browser", "msedge"],
       "disabled": false
     }
   }
 }
 ```
 
-Supported browsers: `chromium`, `firefox`, `msedge`
+---
 
-### API Mode
+## Common Workflows
 
-Requires AWS CLI v2 with valid credentials. No additional MCP configuration needed — the agent runs AWS CLI commands directly via the shell.
+### Workflow 1: Estimate from Design Document
 
-Ensure your AWS profile has access to the BCM Pricing Calculator API in `us-east-1`.
+1. Ask user for estimation mode (recommend API)
+2. Read design/architecture document
+3. Extract AWS services (see detection patterns below)
+4. Present list to user for confirmation and parameter adjustment
+5. Add services ONE AT A TIME with validation
+6. Present results with honest reporting (successes AND failures)
+
+### Workflow 2: Multi-Environment Estimation
+
+For Dev/QA/Staging/Production estimates:
+
+**STRATEGY: Estimate Production first, then derive others with a scaling table.**
+
+```
+- Production: Full parameters (from design doc or user input)
+- Staging: 50-75% of Production compute, same storage
+- QA: 25-50% of Production compute, reduced storage
+- Dev: 10-25% of Production (smallest viable instance types)
+```
+
+**Do NOT create 4 separate API estimates.** Create one Production estimate and present a scaling table:
+
+```markdown
+| Environment | Scaling Factor | Estimated Monthly Cost |
+|-------------|---------------|----------------------|
+| Production  | 100%          | $X,XXX               |
+| Staging     | 60%           | $X,XXX               |
+| QA          | 35%           | $XXX                 |
+| Dev         | 15%           | $XXX                 |
+| **Total**   |               | **$X,XXX**           |
+```
+
+### Workflow 3: Quick Manual Selection
+
+User specifies services directly. Skip document parsing, go straight to estimation.
+
+---
+
+## AWS Service Detection Patterns
+
+| Pattern in Document | AWS Service | BCM Service Code |
+|---------------------|-------------|------------------|
+| Lambda, serverless function | AWS Lambda | `AWSLambda` |
+| S3, object storage, bucket | Amazon S3 | `AmazonS3` |
+| DynamoDB, NoSQL | Amazon DynamoDB | `AmazonDynamoDB` |
+| RDS, relational database, Aurora | Amazon RDS | `AmazonRDS` |
+| API Gateway, REST API | Amazon API Gateway | `AmazonApiGateway` |
+| CloudFront, CDN | Amazon CloudFront | `AmazonCloudFront` |
+| EC2, virtual machine, server | Amazon EC2 | `AmazonEC2` |
+| ECS, Fargate, container | Amazon ECS | `AmazonECS` |
+| SQS, message queue | Amazon SQS | `AmazonSQS` |
+| SNS, notification, pub/sub | Amazon SNS | `AmazonSNS` |
+| Cognito, authentication | Amazon Cognito | `AmazonCognito` |
+| ElastiCache, Redis | Amazon ElastiCache | `AmazonElastiCache` |
+| Route 53, DNS | Amazon Route 53 | `AmazonRoute53` |
+| CloudWatch, monitoring | Amazon CloudWatch | `AmazonCloudWatch` |
+| WAF, firewall | AWS WAF | `awswaf` |
+| Secrets Manager | AWS Secrets Manager | `AWSSecretsManager` |
+| ALB, NLB, load balancer | Elastic Load Balancing | `AWSELB` |
+| VPC, NAT Gateway | Amazon VPC | `AmazonVPC` |
+
+---
+
+## Default Usage Parameters
+
+| Service | Parameter | Default | Unit |
+|---------|-----------|---------|------|
+| Lambda | Requests/month | 1,000,000 | requests |
+| Lambda | Duration | 200 | ms |
+| Lambda | Memory | 256 | MB |
+| EC2 | Instance type | t3.medium | - |
+| EC2 | Hours/month | 730 | hours (24/7) |
+| RDS | Instance type | db.t3.medium | - |
+| RDS | Storage | 100 | GB |
+| S3 | Storage | 100 | GB |
+| API Gateway | Requests/month | 1,000,000 | requests |
+| ElastiCache | Node type | cache.t3.medium | - |
+| CloudWatch | Log ingestion | 50 | GB/month |
+
+---
+
+## Troubleshooting
+
+### API Mode: "No matching usage found"
+
+This is the most common error. It means the `serviceCode + usageType + operation` combination is invalid.
+
+**Recovery strategy:**
+1. Check the validated reference in the `api-workflow` steering file
+2. Use the discovery command: `aws pricing get-products --service-code SERVICE --region us-east-1`
+3. If still failing after 2 attempts, SKIP the service and report it
+4. NEVER retry the same invalid combination more than once
+
+### Browser Mode: Elements not clickable
+
+**Recovery strategy:**
+1. Always dismiss cookie/consent dialogs FIRST (look for "Dismiss", "Accept", or overlay elements)
+2. Use `browser_snapshot` before EVERY interaction
+3. If element not found after 2 attempts, SKIP and report
+4. NEVER click without verifying the target element text matches expected service
+
+### Browser Mode: Wrong service clicked
+
+**Recovery strategy:**
+1. Navigate back immediately
+2. Use full service name in search (e.g., "AWS Lambda" not just "Lambda")
+3. Verify service name in snapshot BEFORE clicking "Configure"
+4. If wrong service clicked twice, SKIP and report
+
+### Cost seems unreasonable
+
+**Sanity check ranges (monthly, per service):**
+- Lambda: $1-$500
+- EC2 (single instance): $10-$2,000
+- RDS (single instance): $15-$5,000
+- ElastiCache: $15-$1,000
+- API Gateway: $3-$500
+- S3: $2-$200
+- CloudWatch: $5-$500
+- Route 53: $1-$50
+- **Total for typical production workload: $200-$10,000/month**
+
+If a single service exceeds $10,000/month or total exceeds $50,000/month, STOP and validate with user before presenting.
+
+---
+
+## Best Practices
+
+- **Always recommend API mode first** — it's 5x more reliable than browser mode
+- **Add services one at a time** — never batch, always verify each one
+- **Use file:// for JSON on Windows** — PowerShell WILL break inline JSON
+- **Validate parameters before submitting** — catch errors early
+- **Report honestly** — partial results with clear failure reporting > fake "complete" results
+- **Respect the circuit breaker** — stop after 2 retries, never loop forever
+- **Sanity-check costs** — if a single service costs more than the user's entire budget, something is wrong
+- **For multi-environment** — estimate Production once, derive others with scaling factors
 
 ---
 
 **MCP Server:** Playwright (`@playwright/mcp`) — used for Browser mode only
-
-## License and support
-
-This power uses the [Playwright MCP server](https://github.com/microsoft/playwright-mcp) (Apache-2.0) and the [AWS BCM Pricing Calculator API](https://docs.aws.amazon.com/cli/latest/reference/bcm-pricing-calculator/).
-
-- [Privacy Policy](https://aws.amazon.com/privacy/)
-- [Support](https://github.com/juancarlos-molina/aws-infrastructure-calculator-power/issues)
